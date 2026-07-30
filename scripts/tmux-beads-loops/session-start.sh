@@ -8,6 +8,13 @@ if [ -z "${TMUX:-}" ]; then
   exit 0
 fi
 
+# A fresh agent in this pane gets a fresh wakeup budget. See stop.sh.
+if [ -n "${TMUX_PANE:-}" ]; then
+  tmux set-option -p -t "${TMUX_PANE}" @beads_stop_sent "" 2>/dev/null || true
+else
+  tmux set-option -p @beads_stop_sent "" 2>/dev/null || true
+fi
+
 auto_manager="${TMUX_BEADS_AUTO_MANAGER:-1}"
 manager_target="$(tmux show -gqv @beads_manager)"
 manager_pane_id="$(tmux show -gqv @beads_manager_pane)"

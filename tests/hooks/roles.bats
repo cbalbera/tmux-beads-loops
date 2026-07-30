@@ -178,6 +178,67 @@ resolve_role_in() {
 }
 
 # =============================================================================
+# Exit wakeups are deduplicated
+# =============================================================================
+
+# A scratch worker pane, so stop.sh clearing @assigned_bead/@worktree_path does
+# not disturb $WKR for the other tests in this file.
+scratch_worker_pane() {
+  local pane
+  pane="$(tmux split-window -h -d -t "$MGR" -P -F '#{pane_id}' 'sleep 300')"
+  tmux set-option -p -t "$pane" @claude_role worker
+  tmux set-option -p -t "$pane" @assigned_bead bd-dedupe
+  tmux set-option -p -t "$pane" @worktree_path "$WORKTREE"
+  echo "$pane"
+}
+
+# Wakeups accumulate in the manager pane across tests, so always measure a delta.
+manager_wakeup_count() {
+  tmux capture-pane -p -t "$MGR" | grep -c 'Sub-agent finished' || true
+}
+
+# send-keys returns before the pty has echoed, so give the count a moment to settle.
+wait_for_wakeups() {
+  local want="$1" i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(manager_wakeup_count)" -ge "$want" ] && return 0
+    sleep 0.2
+  done
+  return 0
+}
+
+@test "both exit paths in one pane wake the manager only once" {
+  # SessionEnd hook and the agent-run.sh EXIT trap, in the order they really run.
+  local pane base count
+  base="$(manager_wakeup_count)"
+  pane="$(scratch_worker_pane)"
+  TMUX_PANE="$pane" bash "${ROOT}/.claude/hooks/stop.sh" || true
+  TMUX_PANE="$pane" bash "${ROOT}/scripts/tmux-beads-loops/stop.sh" || true
+  wait_for_wakeups "$((base + 1))"
+  count="$(manager_wakeup_count)"
+  tmux kill-pane -t "$pane" 2>/dev/null || true
+  [ "$((count - base))" -eq 1 ]
+}
+
+@test "session-start clears the guard so the next agent in the pane notifies" {
+  local pane base count
+  base="$(manager_wakeup_count)"
+  pane="$(scratch_worker_pane)"
+  TMUX_PANE="$pane" bash "${ROOT}/scripts/tmux-beads-loops/stop.sh" || true
+  [ "$(tmux show-options -pqv -t "$pane" @beads_stop_sent)" = "1" ]
+
+  TMUX_PANE="$pane" bash "${ROOT}/.claude/hooks/session-start.sh" >/dev/null 2>&1 || true
+  [ -z "$(tmux show-options -pqv -t "$pane" @beads_stop_sent)" ]
+
+  tmux set-option -p -t "$pane" @assigned_bead bd-dedupe
+  TMUX_PANE="$pane" bash "${ROOT}/scripts/tmux-beads-loops/stop.sh" || true
+  wait_for_wakeups "$((base + 2))"
+  count="$(manager_wakeup_count)"
+  tmux kill-pane -t "$pane" 2>/dev/null || true
+  [ "$((count - base))" -eq 2 ]
+}
+
+# =============================================================================
 # Platform regex portability
 # =============================================================================
 

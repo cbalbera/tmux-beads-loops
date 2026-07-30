@@ -22,6 +22,7 @@ fi
 
 current_pane_id="${TMUX_BEADS_PANE_ID:-$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)}"
 manager_pane_id="${TMUX_BEADS_MANAGER_PANE_ID:-$(tmux show -gqv @beads_manager_pane 2>/dev/null || true)}"
+pane_option_target="${TMUX_PANE:-$current_pane_id}"
 
 if [ -n "$manager_pane_id" ] && [ -n "$current_pane_id" ] && [ "$current_pane_id" = "$manager_pane_id" ]; then
   exit 0
@@ -47,6 +48,20 @@ case "$role" in
     exit 0
     ;;
 esac
+
+# Two independent paths run this script for a single agent exit: the Claude
+# SessionEnd hook and the EXIT trap in agent-run.sh. Either can be the only one
+# that fires (a Codex worker has no SessionEnd hook; a Claude worker started
+# outside agent-run.sh has no trap), so both stay wired and the first to arrive
+# claims the wakeup. The guard is pane-scoped and cleared at session start, so a
+# respawned agent in the same pane notifies again.
+stop_sent="$(tmux show-options -pqv -t "$pane_option_target" @beads_stop_sent 2>/dev/null || true)"
+if [ -z "$stop_sent" ]; then
+  stop_sent="$(tmux show-options -pqv @beads_stop_sent 2>/dev/null || true)"
+fi
+if [ "$stop_sent" = "1" ]; then
+  exit 0
+fi
 
 assigned_bead="${TMUX_BEADS_ASSIGNED_BEAD:-${ASSIGNED_BEAD:-}}"
 if [ -z "$assigned_bead" ]; then
@@ -87,8 +102,13 @@ message="Sub-agent finished. Resume orchestration now. Role: ${role}. Agent: ${a
 tmux set -pt "${TMUX_PANE:-}" @assigned_bead "" 2>/dev/null || tmux set @assigned_bead "" 2>/dev/null || true
 tmux set -pt "${TMUX_PANE:-}" @worktree_path "" 2>/dev/null || tmux set @worktree_path "" 2>/dev/null || true
 
+# Claim the wakeup only once it actually landed: if notify fails (no manager
+# registered yet) the other path is still free to try.
 if [ -x "${script_dir}/notify.sh" ]; then
-  "${script_dir}/notify.sh" "$message" 2>/dev/null || true
+  if "${script_dir}/notify.sh" "$message" 2>/dev/null; then
+    tmux set-option -p -t "$pane_option_target" @beads_stop_sent 1 2>/dev/null \
+      || tmux set-option -p @beads_stop_sent 1 2>/dev/null || true
+  fi
 fi
 
 exit 0

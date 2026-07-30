@@ -32,6 +32,15 @@ stop_script() {
   echo "$(get_hooks_dir)/stop.sh"
 }
 
+# How many wakeups actually reached the manager pane.
+count_wakeups() {
+  if [[ ! -f "$MOCK_TMUX_SENT_KEYS_FILE" ]]; then
+    echo "0"
+    return
+  fi
+  grep -c "Sub-agent finished" "$MOCK_TMUX_SENT_KEYS_FILE" || true
+}
+
 # =============================================================================
 # Session-Start Hook Tests
 # =============================================================================
@@ -296,6 +305,43 @@ stop_script() {
   [ "$status" -eq 0 ]
   [[ "$(mock_get_pane_option "@assigned_bead")" == "" ]]
   [[ "$(mock_get_pane_option "@worktree_path")" == "" ]]
+}
+
+@test "stop wakes the manager exactly once when both exit paths fire" {
+  # The Claude SessionEnd hook and the agent-run.sh EXIT trap both call stop.sh
+  # for a single worker exit. Only the first one may notify.
+  setup_worker_role "$TEST_WORKTREE_ROOT/feature-branch"
+  export TMUX_BEADS_ASSIGNED_BEAD="bd-dup"
+  run bash "$(stop_script)"
+  [ "$status" -eq 0 ]
+  run bash "$(stop_script)"
+  [ "$status" -eq 0 ]
+  [ "$(count_wakeups)" -eq 1 ]
+}
+
+@test "stop records the wakeup guard on the pane" {
+  setup_worker_role "$TEST_WORKTREE_ROOT/feature-branch"
+  run bash "$(stop_script)"
+  [ "$status" -eq 0 ]
+  [[ "$(mock_get_pane_option "@beads_stop_sent")" == "1" ]]
+}
+
+@test "stop notifies again once the guard is cleared for a respawned agent" {
+  setup_worker_role "$TEST_WORKTREE_ROOT/feature-branch"
+  run bash "$(stop_script)"
+  [ "$status" -eq 0 ]
+  mock_set_pane_option "@beads_stop_sent" ""
+  run bash "$(stop_script)"
+  [ "$status" -eq 0 ]
+  [ "$(count_wakeups)" -eq 2 ]
+}
+
+@test "session-start clears a stale stop guard" {
+  setup_worker_role "$TEST_WORKTREE_ROOT/feature-branch"
+  mock_set_pane_option "@beads_stop_sent" "1"
+  run bash "$(get_project_root)/.claude/hooks/session-start.sh"
+  [ "$status" -eq 0 ]
+  [[ "$(mock_get_pane_option "@beads_stop_sent")" == "" ]]
 }
 
 @test "stop notifies manager when wt-manager stops" {

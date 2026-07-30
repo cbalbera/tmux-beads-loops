@@ -24,6 +24,11 @@ role="$(agent_resolve_role)"
 # Stamp pane-scoped so sibling panes in the same window keep distinct roles.
 tmux_set_pane_option "@claude_role" "$role"
 
+# A fresh session in this pane gets a fresh wakeup budget. See
+# scripts/tmux-beads-loops/stop.sh — this hook and the agent-run.sh EXIT trap
+# both call it, and the guard is what keeps the manager from being woken twice.
+tmux_set_pane_option "@beads_stop_sent" ""
+
 # For workers, surface the worktree so the session lands in the right tree.
 if [ "$role" = "worker" ]; then
     worktree_path="$(agent_resolve_worktree)"
