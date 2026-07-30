@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+# ABOUTME: Convert an implementation_plan.json into beads, wiring depends[] as blocks.
+# ABOUTME: Creates in topological order so every blocker exists before its dependents.
+"""
+Turn an implementation_plan.json into a bead per task, ordered so that only
+genuinely unblocked work shows up in `bd ready`.
+
+Task schema (see the implementation-plan skill):
+
+    {"id": 1,
+     "description": "...",
+     "touch_points": [{"file": "...", "location": "...", "status": "..."}],
+     "depends": [2, 3],
+     "completion_status": false}
+
+depends[] entries are plan task ids. An entry containing "-" is passed through
+as a literal bead id, so a plan can also depend on work that already exists.
+
+Ordering: tasks are created in topological order, so a task's blockers are
+already created and their bead ids are passed to `bd create --deps blocks:<id>`
+in the same pass. Only `blocks` gates `bd ready`; the epic parent is
+organizational and deliberately does not gate anything.
+"""
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+
+DEP_ALIASES = ("depends", "depends_on", "dependencies")
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
+    tasks = load_plan(args.plan)
+    if not tasks:
+        die("no tasks found in %s" % args.plan)
+
+    done_ids = {t["id"] for t in tasks if t["completed"]}
+    if args.include_done:
+        done_ids = set()
+    pending = [t for t in tasks if t["id"] not in done_ids]
+    if not pending:
+        die("every task is complete; nothing to create (use --include-done to force)")
+
+    known = {t["id"] for t in tasks}
+    resolve_deps(pending, known, done_ids)
+    order = topo_order(pending)
+
+    already = load_map(args.resume) if args.resume else {}
+    skipped_done = sorted(done_ids)
+    if skipped_done:
+        note("skipping %d completed task(s): %s"
+             % (len(skipped_done), ", ".join(str(i) for i in skipped_done)))
+
+    report_plan(order, already)
+
+    if args.dry_run:
+        print("\n--- commands that would run ---")
+        epic = None if args.epic is False else already.get("__epic__", "<EPIC>")
+        if args.epic is not False and "__epic__" not in already:
+            print(quote(bd_argv(args, epic_argv(args))))
+        for task in order:
+            if str(task["id"]) in already:
+                continue
+            print(quote(bd_argv(args, task_argv(args, task, epic, fake_ids(order, already)))))
+        return 0
+
+    mapping = dict(already)
+    epic_id = mapping.get("__epic__")
+    if args.epic is not False and epic_id is None:
+        epic_id = bd_create(args, epic_argv(args))
+        mapping["__epic__"] = epic_id
+        write_map(args.map_out, mapping)
+        print("epic  %s  %s" % (epic_id, epic_title(args)))
+
+    for task in order:
+        key = str(task["id"])
+        if key in mapping:
+            note("task %s already created as %s; skipping" % (key, mapping[key]))
+            continue
+        try:
+            bead_id = bd_create(args, task_argv(args, task, epic_id, mapping))
+        except SystemExit:
+            # Persist what succeeded so --resume can pick up from here.
+            write_map(args.map_out, mapping)
+            raise
+        mapping[key] = bead_id
+        write_map(args.map_out, mapping)
+        print("task %-4s %s  %s" % (key, bead_id, task["title"]))
+
+    if args.map_out:
+        print("\nmapping written to %s" % args.map_out)
+
+    # dep tree renders blockers upward, so the terminal task shows the whole
+    # chain; the epic's own tree shows nothing useful because parent-child is
+    # organizational.
+    terminal = mapping.get(str(order[-1]["id"]))
+    if terminal:
+        print()
+        run([bd_bin(), "dep", "tree", terminal], check=False)
+    print()
+    run([bd_bin(), "ready"], check=False)
+    return 0
+
+
+# =============================================================================
+# Plan loading and validation
+# =============================================================================
+
+def load_plan(path):
+    try:
+        with open(path) as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        die("plan not found: %s" % path)
+    except ValueError as exc:
+        die("plan is not valid JSON: %s" % exc)
+
+    # Accept a bare list or a wrapper object, since plans get embedded both ways.
+    if isinstance(raw, dict):
+        for key in ("tasks", "implementation_plan", "plan", "steps"):
+            if isinstance(raw.get(key), list):
+                raw = raw[key]
+                break
+        else:
+            die("plan object has no tasks/implementation_plan/plan/steps array")
+    if not isinstance(raw, list):
+        die("plan must be a JSON array of tasks")
+
+    tasks, seen = [], set()
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, dict):
+            die("task #%d is not an object" % index)
+        if "id" not in entry:
+            die("task #%d has no id" % index)
+        task_id = entry["id"]
+        if isinstance(task_id, str) and task_id.isdigit():
+            task_id = int(task_id)
+        if task_id in seen:
+            die("duplicate task id: %s" % task_id)
+        seen.add(task_id)
+
+        description = (entry.get("description") or "").strip()
+        if not description:
+            die("task %s has an empty description" % task_id)
+
+        tasks.append({
+            "id": task_id,
+            "description": description,
+            "title": derive_title(description),
+            "touch_points": entry.get("touch_points") or [],
+            "raw_deps": first_present(entry, DEP_ALIASES) or [],
+            "completed": bool(entry.get("completion_status")),
+            "priority": entry.get("priority"),
+            "labels": entry.get("labels") or [],
+        })
+    return tasks
+
+
+def resolve_deps(pending, known, done_ids):
+    """Split declared deps into in-plan blockers and literal bead ids."""
+    pending_ids = {t["id"] for t in pending}
+    for task in pending:
+        task["blockers"], task["external"] = [], []
+        for dep in task["raw_deps"]:
+            if isinstance(dep, str) and not dep.isdigit():
+                if "-" not in dep:
+                    die("task %s depends on %r, which is neither a task id nor a bead id"
+                        % (task["id"], dep))
+                task["external"].append(dep)
+                continue
+            dep_id = int(dep) if isinstance(dep, str) else dep
+            if dep_id == task["id"]:
+                die("task %s depends on itself" % task["id"])
+            if dep_id in done_ids:
+                note("task %s depends on completed task %s; dependency satisfied"
+                     % (task["id"], dep_id))
+                continue
+            if dep_id not in known:
+                die("task %s depends on unknown task id %s" % (task["id"], dep_id))
+            if dep_id not in pending_ids:
+                continue
+            task["blockers"].append(dep_id)
+
+
+def topo_order(pending):
+    """Kahn, lowest id first, so the same plan always yields the same order."""
+    remaining = {t["id"]: set(t["blockers"]) for t in pending}
+    by_id = {t["id"]: t for t in pending}
+    order = []
+
+    while remaining:
+        ready = sorted(tid for tid, blockers in remaining.items() if not blockers)
+        if not ready:
+            die("dependency cycle among tasks: %s" % describe_cycle(remaining))
+        for tid in ready:
+            order.append(by_id[tid])
+            del remaining[tid]
+        for blockers in remaining.values():
+            blockers.difference_update(ready)
+    return order
+
+
+def describe_cycle(remaining):
+    """Walk blockers until a node repeats, so the error names the actual loop."""
+    start = min(remaining)
+    seen, node = [], start
+    while node not in seen:
+        seen.append(node)
+        nxt = sorted(remaining.get(node) or [])
+        if not nxt:
+            break
+        node = nxt[0]
+    if node in seen:
+        seen = seen[seen.index(node):]
+    return " -> ".join(str(n) for n in seen + [node])
+
+
+# =============================================================================
+# Bead construction
+# =============================================================================
+
+def epic_title(args):
+    return args.epic or ("Implement %s" % os.path.basename(args.plan))
+
+
+def epic_argv(args):
+    body = ["Epic generated from %s." % args.plan]
+    if args.spec:
+        body.append("")
+        body.append("Spec: %s" % args.spec)
+    argv = ["create", epic_title(args), "-t", "epic", "-p", str(args.priority),
+            "--body-file", "-"]
+    return argv, "\n".join(body) + "\n"
+
+
+def task_argv(args, task, epic_id, mapping):
+    argv = ["create", task["title"], "-t", args.type,
+            "-p", str(task["priority"] if task["priority"] is not None else args.priority),
+            "--body-file", "-"]
+
+    design = build_design(task)
+    if design:
+        argv += ["--design", design]
+    acceptance = build_acceptance(args, task)
+    if acceptance:
+        argv += ["--acceptance", acceptance]
+
+    if epic_id:
+        argv += ["--parent", epic_id]
+
+    deps = []
+    for blocker in task["blockers"]:
+        bead = mapping.get(str(blocker))
+        if not bead:
+            die("internal: blocker %s for task %s was not created first"
+                % (blocker, task["id"]))
+        deps.append("blocks:%s" % bead)
+    deps += ["blocks:%s" % ref for ref in task["external"]]
+    if deps:
+        argv += ["--deps", ",".join(deps)]
+
+    for label in args.label + task["labels"]:
+        argv += ["--labels", label]
+
+    return argv, build_body(args, task)
+
+
+def build_body(args, task):
+    lines = [task["description"], ""]
+    lines.append("Plan: %s task %s" % (args.plan, task["id"]))
+    if args.spec:
+        lines.append("Spec: %s — read the relevant section before starting." % args.spec)
+    if task["blockers"] or task["external"]:
+        refs = [str(b) for b in task["blockers"]] + list(task["external"])
+        lines.append("Depends on: %s" % ", ".join(refs))
+    return "\n".join(lines) + "\n"
+
+
+def build_design(task):
+    points = [fmt_touch_point(tp) for tp in task["touch_points"]]
+    points = [p for p in points if p]
+    if not points:
+        return ""
+    return "Touch points:\n" + "\n".join(points)
+
+
+def fmt_touch_point(tp):
+    if isinstance(tp, str):
+        return "- %s" % tp
+    if not isinstance(tp, dict):
+        return ""
+    path = (tp.get("file") or "").strip()
+    if not path:
+        return ""
+    line = "- %s" % path
+    location = (tp.get("location") or "").strip()
+    if location:
+        line += " @ %s" % location
+    status = (tp.get("status") or "").strip()
+    if status:
+        line += " — %s" % status
+    return line
+
+
+def build_acceptance(args, task):
+    lines = ["- Every touch point in Design is implemented."]
+    if task["touch_points"]:
+        lines.append("- touch_points[].status updated in %s." % args.plan)
+    lines.append("- Task %s completion_status set true only when all touch points are done."
+                 % task["id"])
+    if args.verify:
+        lines.append("- Verify: %s" % args.verify)
+    return "\n".join(lines)
+
+
+# =============================================================================
+# bd invocation
+# =============================================================================
+
+def bd_bin():
+    return os.environ.get("BD", "bd")
+
+
+def bd_argv(args, spec):
+    argv, _ = spec
+    full = [bd_bin()] + argv + ["--json"]
+    if args.no_daemon:
+        full.insert(1, "--no-daemon")
+    return full
+
+
+def bd_create(args, spec):
+    """bd reads the body from stdin, which keeps prose out of argv entirely."""
+    _, body = spec
+    argv = bd_argv(args, spec)
+    sys.stdout.flush()
+    proc = subprocess.run(argv, input=body, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        die("bd create failed: %s" % quote(argv))
+    return parse_id(proc.stdout, argv)
+
+
+def parse_id(stdout, argv):
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        die("could not parse bd --json output for %s:\n%s" % (quote(argv), stdout))
+    if isinstance(payload, list):
+        payload = payload[0] if payload else {}
+    bead_id = payload.get("id")
+    if not bead_id:
+        die("bd --json output had no id for %s:\n%s" % (quote(argv), stdout))
+    return bead_id
+
+
+def run(argv, check=True):
+    # Our stdout is block-buffered when piped; flush so subprocess output
+    # interleaves in the order it actually happened.
+    sys.stdout.flush()
+    proc = subprocess.run(argv)
+    if check and proc.returncode != 0:
+        die("command failed: %s" % quote(argv))
+    return proc.returncode
+
+
+# =============================================================================
+# Reporting, mapping, misc helpers
+# =============================================================================
+
+def report_plan(order, already):
+    print("creation order (%d task(s)):" % len(order))
+    for position, task in enumerate(order, 1):
+        refs = [str(b) for b in task["blockers"]] + list(task["external"])
+        blocked = (" blocked-by %s" % ", ".join(refs)) if refs else ""
+        seen = "  [exists %s]" % already[str(task["id"])] if str(task["id"]) in already else ""
+        print("  %2d. task %-4s %s%s%s" % (position, task["id"], task["title"], blocked, seen))
+
+
+def fake_ids(order, already):
+    mapping = dict(already)
+    for task in order:
+        mapping.setdefault(str(task["id"]), "<bead-for-task-%s>" % task["id"])
+    return mapping
+
+
+def load_map(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        note("resume file %s does not exist yet; creating everything" % path)
+        return {}
+    except ValueError as exc:
+        die("resume file %s is not valid JSON: %s" % (path, exc))
+
+
+def write_map(path, mapping):
+    if not path:
+        return
+    directory = os.path.dirname(os.path.abspath(path))
+    with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as tmp:
+        json.dump(mapping, tmp, indent=2, sort_keys=True)
+        tmp.write("\n")
+    os.replace(tmp.name, path)
+
+
+def derive_title(description, limit=72):
+    first = description.strip().splitlines()[0].strip()
+    for stop in (". ", "; "):
+        if stop in first:
+            first = first.split(stop, 1)[0]
+            break
+    first = first.rstrip(".").strip()
+    if len(first) > limit:
+        first = first[:limit].rsplit(" ", 1)[0] + "…"
+    return first or description[:limit]
+
+
+def first_present(entry, keys):
+    for key in keys:
+        if key in entry:
+            value = entry[key]
+            if value is None:
+                return []
+            if not isinstance(value, list):
+                die("%r must be a list on task %s" % (key, entry.get("id")))
+            return value
+    return []
+
+
+def quote(argv):
+    return " ".join(shlex.quote(a) for a in argv)
+
+
+def note(message):
+    sys.stderr.write("plan2beads: %s\n" % message)
+
+
+def die(message):
+    sys.stderr.write("plan2beads: %s\n" % message)
+    raise SystemExit(1)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="plan2beads",
+        description="Create beads from an implementation_plan.json, wiring depends[] as blocks.")
+    parser.add_argument("plan", help="path to implementation_plan.json")
+    parser.add_argument("--spec", help="spec pointer added to every bead (e.g. 'docs/spec.md §4')")
+    parser.add_argument("--verify", help="verification command added to acceptance criteria")
+    parser.add_argument("--epic", nargs="?", const=None, default=False,
+                        help="create an epic parent; optional title (default: derived from plan)")
+    parser.add_argument("--priority", default="2", help="default priority 0-4 (default 2)")
+    parser.add_argument("--type", default="task", help="issue type for tasks (default task)")
+    parser.add_argument("--label", action="append", default=[], help="label to add (repeatable)")
+    parser.add_argument("--include-done", action="store_true",
+                        help="also create tasks whose completion_status is true")
+    parser.add_argument("--map-out", help="write a plan-task-id -> bead-id JSON mapping here")
+    parser.add_argument("--resume", help="mapping file to resume from; already-created tasks skipped")
+    parser.add_argument("--no-daemon", action="store_true", help="pass --no-daemon to bd")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the order and the exact bd commands, create nothing")
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

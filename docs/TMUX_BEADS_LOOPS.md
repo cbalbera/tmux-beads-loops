@@ -106,6 +106,58 @@ codexd
 
 Note: tmux panes require splits, but this keeps everything in the same window (no new windows).
 
+## Turn an Implementation Plan Into Beads
+
+`plan2beads` converts an `implementation_plan.json` into one bead per task and
+wires `depends[]` as `blocks` dependencies, so `bd ready` only ever surfaces
+work whose prerequisites are closed.
+
+```bash
+# Always look first: prints the creation order and the exact bd commands.
+scripts/tmux-beads-loops/plan2beads implementation_plan.json \
+  --spec 'docs/spec.md' --verify 'go test ./...' --epic 'Auth system' --dry-run
+
+# Then create, recording a task-id -> bead-id mapping.
+scripts/tmux-beads-loops/plan2beads implementation_plan.json \
+  --spec 'docs/spec.md' --verify 'go test ./...' --epic 'Auth system' \
+  --map-out plan-beads.json
+```
+
+Expected task shape (extra keys are ignored):
+
+```json
+{"id": 1,
+ "description": "...",
+ "touch_points": [{"file": "src/x.py", "location": "fn", "status": "new"}],
+ "depends": [2, 3],
+ "completion_status": false}
+```
+
+How the mapping works:
+
+- `description` → bead description, plus a `Plan:`/`Spec:` pointer line
+- `touch_points[]` → `### Design`
+- `depends[]` → `blocks` dependencies; an entry containing `-` is treated as an
+  existing bead id, so a plan can depend on work already tracked
+- `completion_status: true` → skipped, and dependencies on it count as satisfied
+  (override with `--include-done`)
+- `--epic` creates a parent so tasks get hierarchical ids (`bd-a3f8e9.1`).
+  Parent-child is organizational only — **only `blocks` gates `bd ready`**
+
+Notes:
+
+- Tasks are created in topological order, so each blocker exists before its
+  dependents and the whole graph is wired in a single pass. Cycles, unknown ids
+  and self-dependencies are rejected **before** anything is created.
+- Re-running duplicates beads. Pass `--resume plan-beads.json` to skip tasks
+  already created — this is also the recovery path if a `bd create` fails
+  partway, since the mapping is written after every successful create.
+- `bd dep tree <last task>` shows the chain; the epic's own tree does not.
+- A dependency chain does not fit worktree-per-bead, because each worktree is a
+  separate branch and task N+1 needs task N's commits. Run a chain as
+  successive beads in **one** worktree, and reserve worktree-per-bead for
+  branches of the graph that touch disjoint files.
+
 ## Create Worktrees Per Agent
 
 ```bash
