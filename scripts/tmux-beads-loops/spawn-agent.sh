@@ -160,6 +160,8 @@ stamp_pane() {
   tmux set-option -p -t "$pane_id" @claude_role "$role" 2>/dev/null || true
   tmux set-option -p -t "$pane_id" @assigned_bead "$bead" 2>/dev/null || true
   tmux set-option -p -t "$pane_id" @worktree_path "$worktree" 2>/dev/null || true
+  # tmux recycles pane ids, so never inherit a previous occupant's stop guard.
+  tmux set-option -p -t "$pane_id" @beads_stop_sent "" 2>/dev/null || true
 }
 
 manager="${BEADS_MANAGER_TARGET:-$(tmux show -gqv @beads_manager)}"
