@@ -16,26 +16,19 @@ Activate tmux multi-agent orchestration mode.
 # Rename current window to coordinator
 tmux rename-window coordinator
 
-# Register as beads manager
-SESSION=$(tmux display-message -p '#S')
-WINDOW=$(tmux display-message -p '#I')
-PANE=$(tmux display-message -p '#P')
-PANE_ID=$(tmux display-message -p '#{pane_id}')
-
-tmux set -g @beads_manager "${SESSION}:${WINDOW}"
-tmux set -g @beads_manager_pane "$PANE_ID"
-tmux set -g @claude_role "coordinator"
+# Register this pane as the beads manager. Do NOT set these options by hand:
+# manager-init.sh records the pane id and stamps @claude_role pane-scoped, so
+# workers in the same window keep their own role.
+scripts/tmux-beads-loops/manager-init.sh
 ```
 
 ### 2. Create Worktree Manager Window (Same Session)
 
 ```bash
-# Get current session name
-SESSION=$(tmux display-message -p '#S')
-
-# Create new window in THIS session
-tmux new-window -t "$SESSION" -n wt-manager
-tmux send-keys -t "${SESSION}:wt-manager" "claude" Enter
+# Spawn the worktree manager in the manager's session. --role keeps it out of
+# the worker guardrails, which would otherwise block its git and cd commands.
+scripts/tmux-beads-loops/spawn-agent.sh claude \
+  --mode window --name wt-manager --role wt-manager
 ```
 
 ### 3. Confirm Setup
@@ -54,7 +47,7 @@ You manage work via beads and delegate to workers:
 1. `bd ready` - find available work
 2. Ask wt-manager: "Create a worktree for beads-XXX"
 3. Wait for wt-manager to confirm window is ready
-4. Send work: `tmux send-keys -t beads-XXX "Work on beads-XXX: <description>" Enter`
+4. Send work: `scripts/tmux-beads-loops/delegate.sh --window beads-XXX -- "Work on beads-XXX: <description>"`
 5. Wait for worker to report completion
 6. `bd sync --from-main` to pull updates
 7. Repeat
@@ -62,5 +55,7 @@ You manage work via beads and delegate to workers:
 ## Rules
 - Never implement code yourself - delegate to workers
 - One bead per worker at a time
-- Natural language communication via tmux send-keys
-- Always end send-keys with `Enter`
+- Natural language communication, sent with `delegate.sh` (it appends Enter and
+  refuses to target your own pane or the manager pane)
+- If you do call `tmux send-keys` directly, it must end with `Enter` — the
+  pre-bash hook blocks it otherwise

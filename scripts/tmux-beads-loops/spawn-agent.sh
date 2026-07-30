@@ -17,6 +17,8 @@ Options:
   --base-pane <index>      Pane index to split from (default: manager or current)
   --name <label>           Window name (window mode) or pane title (pane mode)
   --worktree <path>        Working directory for the new pane/window
+  --bead <id>              Bead assigned to this agent (stamped on the pane)
+  --role <role>            Agent role (default: worker)
   --cmd <command>          Override the command to run
   --shell <shell>          Shell binary (default: $SHELL)
   --shell-flags <flags>    Shell flags (default: -lic)
@@ -45,6 +47,8 @@ shift
 
 window_name=""
 worktree=""
+bead=""
+role="worker"
 command=""
 shell="${TMUX_BEADS_SHELL:-${SHELL:-/bin/zsh}}"
 shell_flags="${TMUX_BEADS_SHELL_FLAGS:--lic}"
@@ -72,6 +76,14 @@ while [ "$#" -gt 0 ]; do
       ;;
     --worktree)
       worktree="$2"
+      shift 2
+      ;;
+    --bead)
+      bead="$2"
+      shift 2
+      ;;
+    --role)
+      role="$2"
       shift 2
       ;;
     --cmd)
@@ -131,6 +143,25 @@ if [ -z "$command" ]; then
   fi
 fi
 
+# Absolute path: the hooks test the worktree with -d and compare absolute
+# prefixes when guarding cd, so a relative value would silently not match.
+if [ -n "$worktree" ]; then
+  if [ ! -d "$worktree" ]; then
+    echo "tmux-beads-loops: worktree not found: $worktree" >&2
+    exit 1
+  fi
+  worktree="$(cd "$worktree" && pwd)"
+fi
+
+# Stamp identity on the pane we just made. Pane-scoped so sibling panes in the
+# same window stay independent, and so hooks never have to guess from names.
+stamp_pane() {
+  local pane_id="$1"
+  tmux set-option -p -t "$pane_id" @claude_role "$role" 2>/dev/null || true
+  tmux set-option -p -t "$pane_id" @assigned_bead "$bead" 2>/dev/null || true
+  tmux set-option -p -t "$pane_id" @worktree_path "$worktree" 2>/dev/null || true
+}
+
 manager="${BEADS_MANAGER_TARGET:-$(tmux show -gqv @beads_manager)}"
 if [ -n "$manager" ]; then
   session="${manager%%:*}"
@@ -183,6 +214,8 @@ if [ "$mode" = "pane" ]; then
     new_pane_id="$(tmux split-window $split_flag -t "$target" -P -F '#{pane_id}' "$runner" --kind "$kind" --shell "$shell" --shell-flags "$shell_flags" --command "$command")"
   fi
 
+  stamp_pane "$new_pane_id"
+
   if [ -n "$window_name" ]; then
     tmux select-pane -t "$new_pane_id" -T "$window_name"
   fi
@@ -206,9 +239,11 @@ if [ -z "$window_name" ]; then
 fi
 
 if [ -n "$worktree" ]; then
-  tmux new-window -t "$session" -n "$window_name" -c "$worktree" "${script_dir}/agent-run.sh" --kind "$kind" --shell "$shell" --shell-flags "$shell_flags" --command "$command"
+  new_pane_id="$(tmux new-window -t "$session" -n "$window_name" -c "$worktree" -P -F '#{pane_id}' "${script_dir}/agent-run.sh" --kind "$kind" --shell "$shell" --shell-flags "$shell_flags" --command "$command")"
 else
-  tmux new-window -t "$session" -n "$window_name" "${script_dir}/agent-run.sh" --kind "$kind" --shell "$shell" --shell-flags "$shell_flags" --command "$command"
+  new_pane_id="$(tmux new-window -t "$session" -n "$window_name" -P -F '#{pane_id}' "${script_dir}/agent-run.sh" --kind "$kind" --shell "$shell" --shell-flags "$shell_flags" --command "$command")"
 fi
+
+stamp_pane "$new_pane_id"
 
 echo "tmux-beads-loops: spawned ${window_name} in ${session} (${command})"

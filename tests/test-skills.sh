@@ -2,7 +2,7 @@
 # Test script to validate skill file structure for tmux multi-agent orchestration
 # TDD: Run this before and after implementing skills
 
-SKILLS_DIR="/Users/braydon/projects/experiments/tmux-beads-loops/.claude/skills"
+SKILLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)/.claude/skills"
 PASS=0
 FAIL=0
 
@@ -48,7 +48,7 @@ check_skill "coordinator"
 if [[ -f "$SKILLS_DIR/coordinator/SKILL.md" ]]; then
     check_content "coordinator" "Coordinator"
     check_content "coordinator" "bd ready"
-    check_content "coordinator" "tmux send-keys"
+    check_content "coordinator" "delegate.sh"
     check_content "coordinator" "wt-manager"
 fi
 
@@ -59,8 +59,8 @@ echo "Testing wt-manager skill..."
 check_skill "wt-manager"
 if [[ -f "$SKILLS_DIR/wt-manager/SKILL.md" ]]; then
     check_content "wt-manager" "Worktree Manager"
-    check_content "wt-manager" "git worktree"
-    check_content "wt-manager" "tmux new-window"
+    check_content "wt-manager" "worktree-create.sh"
+    check_content "wt-manager" "spawn-agent.sh"
     check_content "wt-manager" "@worktree_path"
 fi
 

@@ -28,59 +28,19 @@ if [ -z "$command" ]; then
     exit 0
 fi
 
-# Get role from tmux (or env fallback)
+hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# shellcheck source=/dev/null
+. "${hook_dir}/agent-context.sh"
+
+# Role and worktree resolution is shared with the other hooks; see
+# agent-context.sh. Reading them pane-scoped is what makes these guardrails
+# apply to pane-mode workers at all.
 get_role() {
-    if [ -z "${TMUX:-}" ]; then
-        echo "unknown"
-        return
-    fi
-
-    # First check environment variable (faster)
-    if [ -n "${CLAUDE_ROLE:-}" ]; then
-        echo "$CLAUDE_ROLE"
-        return
-    fi
-
-    # Then check tmux option
-    local role
-    role="$(tmux show -gqv "@claude_role" 2>/dev/null || true)"
-    if [ -n "$role" ]; then
-        echo "$role"
-        return
-    fi
-
-    # Fallback: detect from window name
-    local window_name
-    local target="${TMUX_PANE:-}"
-    if [ -n "$target" ]; then
-        window_name="$(tmux display-message -p -t "$target" '#W' 2>/dev/null || true)"
-    else
-        window_name="$(tmux display-message -p '#W' 2>/dev/null || true)"
-    fi
-
-    case "$window_name" in
-        coordinator) echo "coordinator" ;;
-        wt-manager) echo "wt-manager" ;;
-        beads-*|wt-*) echo "worker" ;;
-        *) echo "unknown" ;;
-    esac
+    agent_resolve_role
 }
 
-# Get worktree path from tmux
 get_worktree_path() {
-    if [ -z "${TMUX:-}" ]; then
-        echo ""
-        return
-    fi
-
-    # First check environment variable
-    if [ -n "${WORKTREE_PATH:-}" ]; then
-        echo "$WORKTREE_PATH"
-        return
-    fi
-
-    # Then check tmux option
-    tmux show -gqv "@worktree_path" 2>/dev/null || true
+    agent_resolve_worktree
 }
 
 # Check if command is tmux send-keys without Enter
@@ -88,9 +48,9 @@ check_tmux_send_keys() {
     local cmd="$1"
 
     # Match tmux send-keys without "Enter" at end
-    if echo "$cmd" | grep -qE '^tmux\s+send-keys'; then
+    if echo "$cmd" | grep -qE '^[[:space:]]*tmux[[:space:]]+send-keys'; then
         # Check if it ends with "Enter" (case insensitive for safety)
-        if ! echo "$cmd" | grep -qEi '\s+Enter\s*$'; then
+        if ! echo "$cmd" | grep -qEi '[[:space:]]+Enter[[:space:]]*$'; then
             echo "ERROR: tmux send-keys must end with 'Enter' to complete the command."
             echo "Use: tmux send-keys -t <target> \"<message>\" Enter"
             return 1
@@ -99,13 +59,43 @@ check_tmux_send_keys() {
     return 0
 }
 
+# Collapse . and .. lexically and make the path absolute. Done in-shell rather
+# than with realpath because the target need not exist yet, and without arrays
+# because macOS ships bash 3.2.
+normalize_path() {
+    local path="$1"
+    local base="${2:-$PWD}"
+    local abs part result=""
+
+    case "$path" in
+        /*) abs="$path" ;;
+        "~") abs="$HOME" ;;
+        "~/"*) abs="$HOME/${path#\~/}" ;;
+        *) abs="$base/$path" ;;
+    esac
+
+    local OLD_IFS="$IFS"
+    IFS='/'
+    for part in $abs; do
+        case "$part" in
+            ''|.) ;;
+            ..) result="${result%/*}" ;;
+            *) result="$result/$part" ;;
+        esac
+    done
+    IFS="$OLD_IFS"
+
+    echo "${result:-/}"
+}
+
 # Check if cd command goes outside worktree
 check_cd_command() {
     local cmd="$1"
     local worktree="$2"
 
-    # Only check actual cd commands
-    if ! echo "$cmd" | grep -qE '^\s*cd\s'; then
+    # POSIX classes, not \s: BSD sed silently ignores \s, which left the target
+    # path unextracted and made this guard a no-op on macOS.
+    if ! echo "$cmd" | grep -qE '^[[:space:]]*cd([[:space:]]|$)'; then
         return 0
     fi
 
@@ -116,27 +106,34 @@ check_cd_command() {
 
     # Extract the target path from cd command
     local target_path
-    target_path="$(echo "$cmd" | sed -E 's/^\s*cd\s+//' | sed -E 's/\s*[;&|].*$//' | sed 's/^"//' | sed 's/"$//' | sed "s/^'//" | sed "s/'$//")"
+    target_path="$(echo "$cmd" \
+        | sed -E 's/^[[:space:]]*cd[[:space:]]*//' \
+        | sed -E 's/[[:space:]]*[;&|].*$//' \
+        | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+        | sed 's/^"//' | sed 's/"$//' | sed "s/^'//" | sed "s/'$//")"
 
-    # Handle relative paths - if it starts with . or doesn't start with /, it's relative
-    if [[ "$target_path" != /* ]]; then
-        # Relative paths within worktree are OK
-        return 0
+    # Bare `cd` goes to $HOME, which is outside the worktree.
+    if [ -z "$target_path" ]; then
+        target_path="$HOME"
     fi
 
-    # Absolute path - check if it's within worktree
-    # Normalize paths by removing trailing slashes
-    local normalized_worktree="${worktree%/}"
-    local normalized_target="${target_path%/}"
+    # Resolve against the worktree, then compare canonical paths: a relative
+    # target such as ../.. escapes just as surely as an absolute one, and the
+    # previous version waved every relative path through.
+    local normalized_worktree normalized_target
+    normalized_worktree="$(normalize_path "$worktree")"
+    normalized_target="$(normalize_path "$target_path" "$normalized_worktree")"
 
-    # Check if target starts with worktree path
-    if [[ "$normalized_target" == "$normalized_worktree"* ]]; then
+    if [ "$normalized_target" = "$normalized_worktree" ]; then
         return 0
     fi
+    case "$normalized_target" in
+        "$normalized_worktree"/*) return 0 ;;
+    esac
 
     echo "ERROR: Workers cannot cd outside their worktree."
-    echo "Worktree: $worktree"
-    echo "Blocked path: $target_path"
+    echo "Worktree: $normalized_worktree"
+    echo "Blocked path: $normalized_target"
     return 1
 }
 
@@ -145,22 +142,22 @@ check_git_checkout() {
     local cmd="$1"
 
     # Only check git checkout commands
-    if ! echo "$cmd" | grep -qE '^\s*git\s+checkout'; then
+    if ! echo "$cmd" | grep -qE '^[[:space:]]*git[[:space:]]+checkout'; then
         return 0
     fi
 
     # Allow git checkout -- (file checkout)
-    if echo "$cmd" | grep -qE '^\s*git\s+checkout\s+(--\s|.*\s--)'; then
+    if echo "$cmd" | grep -qE '^[[:space:]]*git[[:space:]]+checkout[[:space:]]+(--[[:space:]]|.*[[:space:]]--)'; then
         return 0
     fi
 
     # Allow git checkout with file paths (containing / or .)
     # This is a heuristic - branch names typically don't have / at start or .
     local args
-    args="$(echo "$cmd" | sed -E 's/^\s*git\s+checkout\s+//')"
+    args="$(echo "$cmd" | sed -E 's/^[[:space:]]*git[[:space:]]+checkout[[:space:]]+//')"
 
     # If first non-flag arg looks like a file path, allow
-    if echo "$args" | grep -qE '^(-[a-zA-Z]+\s+)*[./]'; then
+    if echo "$args" | grep -qE '^(-[a-zA-Z]+[[:space:]]+)*[./]'; then
         return 0
     fi
 

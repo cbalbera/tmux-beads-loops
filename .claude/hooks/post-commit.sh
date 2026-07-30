@@ -25,40 +25,11 @@ if [ -z "${TMUX:-}" ]; then
     exit 0
 fi
 
-# Get role from tmux (or env fallback)
-get_role() {
-    # First check environment variable (faster)
-    if [ -n "${CLAUDE_ROLE:-}" ]; then
-        echo "$CLAUDE_ROLE"
-        return
-    fi
+hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# shellcheck source=/dev/null
+. "${hook_dir}/agent-context.sh"
 
-    # Then check tmux option
-    local role
-    role="$(tmux show -gqv "@claude_role" 2>/dev/null || true)"
-    if [ -n "$role" ]; then
-        echo "$role"
-        return
-    fi
-
-    # Fallback: detect from window name
-    local window_name
-    local target="${TMUX_PANE:-}"
-    if [ -n "$target" ]; then
-        window_name="$(tmux display-message -p -t "$target" '#W' 2>/dev/null || true)"
-    else
-        window_name="$(tmux display-message -p '#W' 2>/dev/null || true)"
-    fi
-
-    case "$window_name" in
-        coordinator) echo "coordinator" ;;
-        wt-manager) echo "wt-manager" ;;
-        beads-*|wt-*) echo "worker" ;;
-        *) echo "unknown" ;;
-    esac
-}
-
-role="$(get_role)"
+role="$(agent_resolve_role)"
 
 # Only run bd sync for workers
 if [ "$role" != "worker" ]; then

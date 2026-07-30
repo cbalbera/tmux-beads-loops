@@ -1,14 +1,12 @@
 #!/bin/bash
 # ABOUTME: Claude Code session-start hook for tmux-beads-loops multi-agent orchestration.
-# ABOUTME: Detects agent role from tmux window name, sets tmux options, outputs cwd for workers.
+# ABOUTME: Resolves agent role pane-scoped, stamps it, and reports the worker worktree.
 #
-# Window name patterns:
-#   - "coordinator" -> coordinator role
-#   - "wt-manager"  -> worktree manager role
-#   - "beads-*"     -> worker role
-#   - "wt-*"        -> worker role
-#
-# For workers: reads @worktree_path and outputs "cwd: <path>" to change working directory.
+# Role comes from (most specific first): CLAUDE_ROLE env, pane/window/global
+# @claude_role, the registered manager pane, then the window name. See
+# agent-context.sh — this previously inferred role from window names only, which
+# made every pane-mode worker "unknown" and left the pre-bash guardrails inert,
+# and it wrote @claude_role globally so panes clobbered each other.
 
 # Don't use set -e here - we want graceful handling of missing tmux
 
@@ -17,63 +15,20 @@ if [ -z "${TMUX:-}" ]; then
     exit 0
 fi
 
-# Get window name from tmux
-get_window_name() {
-    local target="${TMUX_PANE:-}"
-    if [ -n "$target" ]; then
-        tmux display-message -p -t "$target" '#W' 2>/dev/null
-    else
-        tmux display-message -p '#W' 2>/dev/null
-    fi
-}
+hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# shellcheck source=/dev/null
+. "${hook_dir}/agent-context.sh"
 
-# Detect role based on window name
-detect_role() {
-    local window_name="$1"
-    case "$window_name" in
-        coordinator)
-            echo "coordinator"
-            ;;
-        wt-manager)
-            echo "wt-manager"
-            ;;
-        beads-*|wt-*)
-            echo "worker"
-            ;;
-        *)
-            echo "unknown"
-            ;;
-    esac
-}
+role="$(agent_resolve_role)"
 
-# Get tmux option value
-get_tmux_option() {
-    local option="$1"
-    tmux show -gqv "$option" 2>/dev/null || true
-}
+# Stamp pane-scoped so sibling panes in the same window keep distinct roles.
+tmux_set_pane_option "@claude_role" "$role"
 
-# Set tmux option
-set_tmux_option() {
-    local option="$1"
-    local value="$2"
-    tmux set -g "$option" "$value" 2>/dev/null || true
-}
-
-# Main logic
-window_name="$(get_window_name)"
-if [ -z "$window_name" ]; then
-    exit 0
-fi
-
-role="$(detect_role "$window_name")"
-
-# Set the role in tmux options
-set_tmux_option "@claude_role" "$role"
-
-# For workers, check for worktree path and output cwd directive
+# For workers, surface the worktree so the session lands in the right tree.
 if [ "$role" = "worker" ]; then
-    worktree_path="$(get_tmux_option "@worktree_path")"
+    worktree_path="$(agent_resolve_worktree)"
     if [ -n "$worktree_path" ] && [ -d "$worktree_path" ]; then
+        tmux_set_pane_option "@worktree_path" "$worktree_path"
         echo "cwd: $worktree_path"
     fi
 fi

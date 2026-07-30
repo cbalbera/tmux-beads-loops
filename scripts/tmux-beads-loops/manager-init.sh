@@ -32,4 +32,8 @@ tmux set -g @beads_manager_pane "$pane_id"
 tmux set -g @beads_manager_pane_index "$pane_index"
 tmux set -g @beads_manager_pane_target "$pane_target"
 
+# Stamp the role pane-scoped so the coordinator is never mistaken for a worker
+# and never picks up the worker guardrails.
+tmux set-option -p -t "$pane_id" @claude_role "coordinator" 2>/dev/null || true
+
 echo "tmux-beads-loops: manager set to ${target} (${window_name}) pane ${pane_index}"
