@@ -29,7 +29,7 @@ npx bats tests/hooks/
 npx bats --verbose-run tests/hooks/hooks.bats
 
 # Run specific test by name filter
-npx bats --filter "session-start" tests/hooks/hooks.bats
+npx bats --filter "session-start" tests/hooks/roles.bats
 
 # If bats is installed globally
 bats tests/hooks/
@@ -38,7 +38,13 @@ bats tests/hooks/
 ## Test Structure
 
 - `test_helper.bash` - Mock tmux environment and helper functions
-- `hooks.bats` - Test cases for all hooks
+- `hooks.bats` - Mock-driven test cases for pre-bash, post-commit, and stop
+- `roles.bats` - Integration tests against a real tmux server
+
+The mock cannot distinguish pane, window, and global option scopes
+(`_mock_tmux_show_options` delegates straight to `_mock_tmux_show`), so anything
+that depends on *where* an option is written belongs in `roles.bats`. Role
+resolution and `session-start` both do.
 
 ## Mock Environment
 
@@ -72,11 +78,12 @@ The test helper provides:
 
 ## Test Categories
 
-### Session-Start Hook Tests
+### Session-Start Hook Tests (`roles.bats`)
 
-- Role detection from window name
-- @claude_role option setting
-- @beads_manager registration
+- `cwd:` directive for a worker with an existing worktree, and its absence for
+  the coordinator or a missing worktree
+- `@claude_role` stamped on the invoking pane and *not* globally
+- Silent exit 0 outside tmux
 
 ### Pre-Bash Hook Tests
 
@@ -109,11 +116,18 @@ The test helper provides:
 }
 ```
 
-## TDD Workflow
+## Every test must run the hook
 
-These tests are written in TDD style - they define expected behavior before the hooks are implemented. The tests currently pass because they test the mock infrastructure and document expected hook behavior.
+A test that only asserts on values the setup helper exported proves nothing and
+passes forever. Five `session-start` tests here did exactly that, which is why
+the global-vs-pane option scope bug and the BSD-sed `\s` bug both shipped while
+the suite was green. Invoke the hook and assert on its observable effects: exit
+status, stdout, and the tmux options it wrote.
 
-When implementing actual hooks, integrate them with the test harness to verify behavior:
+The same trap applies to the environment. `agent_resolve_role` reads
+`CLAUDE_ROLE`/`TMUX_BEADS_ROLE` before consulting any tmux option, so running the
+suite from inside an orchestrated pane makes every pane resolve to *that* pane's
+role. `roles.bats` scrubs those in `scrub_agent_env`; new suites must too.
 
 ```bash
 # Run tests during hook implementation

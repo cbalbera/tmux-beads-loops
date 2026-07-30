@@ -43,67 +43,15 @@ count_wakeups() {
 
 # =============================================================================
 # Session-Start Hook Tests
+#
+# Deliberately absent. The five that lived here never invoked
+# .claude/hooks/session-start.sh — they asserted on the very variables
+# setup_*_role had exported moments earlier, so they passed unconditionally.
+# The mock tmux below also conflates option scopes (_mock_tmux_show_options
+# delegates straight to _mock_tmux_show), so it cannot express the pane-vs-global
+# distinction session-start exists to get right. The real coverage lives in
+# roles.bats, which drives an actual tmux server.
 # =============================================================================
-
-@test "session-start detects coordinator role from window name" {
-  # Setup: Window named "coordinator"
-  export MOCK_TMUX_WINDOW_NAME="coordinator"
-  export MOCK_TMUX_PANE_ID="%0"
-  mock_set_global_option "@beads_manager_pane" "%0"
-
-  # The hook should detect this as the coordinator
-  # Since hooks don't exist yet, this test documents expected behavior
-  setup_coordinator_role
-
-  # Verify the role was set correctly
-  [[ "$TMUX_BEADS_ROLE" == "manager" ]]
-}
-
-@test "session-start detects wt-manager role" {
-  # Setup: Window named "wt-manager" (worktree manager)
-  setup_wt_manager_role
-
-  # The hook should detect this as a wt-manager
-  [[ "$TMUX_BEADS_ROLE" == "wt-manager" ]]
-  [[ "$MOCK_TMUX_WINDOW_NAME" == "wt-manager" ]]
-}
-
-@test "session-start detects worker role and cds to worktree" {
-  # Setup: Worker window with worktree path
-  local worktree_path="$TEST_WORKTREE_ROOT/feature-branch"
-  setup_worker_role "$worktree_path"
-
-  # The hook should detect this as a worker and set worktree path
-  [[ "$TMUX_BEADS_ROLE" == "worker" ]]
-  [[ "$TMUX_BEADS_WORKTREE_PATH" == "$worktree_path" ]]
-}
-
-@test "session-start sets tmux @claude_role option" {
-  # Setup coordinator role
-  setup_coordinator_role
-
-  # Simulate what the hook should do
-  tmux set -g @claude_role "coordinator"
-
-  # Verify the option was set
-  local role
-  role=$(mock_get_global_option "@claude_role")
-  [[ "$role" == "coordinator" ]]
-}
-
-@test "session-start sets @beads_manager for first pane" {
-  # First pane should register itself as manager
-  export MOCK_TMUX_SESSION="test-session"
-  export MOCK_TMUX_WINDOW="0"
-  export MOCK_TMUX_PANE_ID="%0"
-
-  # After hook runs, manager should be set
-  tmux set -g @beads_manager "${MOCK_TMUX_SESSION}:${MOCK_TMUX_WINDOW}"
-  tmux set -g @beads_manager_pane "$MOCK_TMUX_PANE_ID"
-
-  [[ "$(mock_get_global_option "@beads_manager")" == "test-session:0" ]]
-  [[ "$(mock_get_global_option "@beads_manager_pane")" == "%0" ]]
-}
 
 # =============================================================================
 # Pre-Bash Hook Tests

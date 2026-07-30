@@ -481,7 +481,12 @@ reset_mock_state() {
   MOCK_TMUX_PANE_INDEX="0"
   MOCK_TMUX_PANE_ID="%0"
 
-  # Clear exported environment
+  # Clear exported environment. CLAUDE_ROLE/WORKTREE_PATH/ASSIGNED_BEAD outrank
+  # the TMUX_BEADS_* names in agent-context.sh, so leaving them set lets the
+  # ambient pane's identity leak into every test.
+  unset CLAUDE_ROLE
+  unset WORKTREE_PATH
+  unset ASSIGNED_BEAD
   unset TMUX_BEADS_ROLE
   unset TMUX_BEADS_WORKTREE_PATH
   unset TMUX_BEADS_MANAGER_TARGET

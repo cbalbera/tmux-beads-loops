@@ -12,6 +12,15 @@ repo_root() {
   cd "${BATS_TEST_DIRNAME}/../.." && pwd
 }
 
+# Ambient identity beats every tmux option in agent_resolve_role. Running the
+# suite from inside an orchestrated pane therefore made every pane resolve to
+# that pane's role, so the coordinator cases failed. Scrub before resolving.
+scrub_agent_env() {
+  unset CLAUDE_ROLE TMUX_BEADS_ROLE
+  unset WORKTREE_PATH TMUX_BEADS_WORKTREE_PATH
+  unset ASSIGNED_BEAD TMUX_BEADS_ASSIGNED_BEAD
+}
+
 # The scripts only test that $TMUX is non-empty; targeting uses $TMUX_PANE. That
 # lets the suite drive them without running inside a tmux client.
 fake_tmux_env() {
@@ -22,6 +31,8 @@ setup_file() {
   if ! command -v tmux >/dev/null 2>&1; then
     return 0
   fi
+
+  scrub_agent_env
 
   mkdir -p "$STATE_DIR"
   local root session worktree mgr wkr
@@ -70,6 +81,7 @@ setup() {
   # shellcheck source=/dev/null
   . "${STATE_DIR}/env"
   ROOT="$(repo_root)"
+  scrub_agent_env
   fake_tmux_env
 }
 
@@ -257,4 +269,60 @@ wait_for_wakeups() {
 @test "send-keys with Enter is allowed" {
   run_pre_bash "$MGR" "tmux send-keys -t foo 'hello' Enter"
   [ "$status" -eq 0 ]
+}
+
+# =============================================================================
+# session-start
+#
+# These replace five hooks.bats tests that asserted on variables the mock helper
+# had just exported and never ran the hook at all. They passed unconditionally,
+# which is how the global-vs-pane option scope bug shipped green.
+# =============================================================================
+
+# Run session-start.sh as if invoked from a given pane.
+run_session_start() {
+  local pane="$1"
+  TMUX_PANE="$pane" run bash "${ROOT}/.claude/hooks/session-start.sh"
+}
+
+@test "session-start tells a worker pane to cd to its worktree" {
+  run_session_start "$WKR"
+  [ "$status" -eq 0 ]
+  [ "$output" = "cwd: $WORKTREE" ]
+}
+
+@test "session-start stamps the worker role pane-scoped, never globally" {
+  # Clear both scopes so the assertion proves this run wrote the pane option,
+  # rather than reading back what spawn-agent stamped earlier.
+  tmux set -gu @claude_role 2>/dev/null || true
+  tmux set-option -pu -t "$WKR" @claude_role 2>/dev/null || true
+
+  TMUX_PANE="$WKR" CLAUDE_ROLE=worker run bash "${ROOT}/.claude/hooks/session-start.sh"
+  [ "$status" -eq 0 ]
+  [ "$(tmux show-options -pqv -t "$WKR" @claude_role)" = "worker" ]
+  [ -z "$(tmux show -gqv @claude_role)" ]
+}
+
+@test "session-start stamps the coordinator pane and emits no cwd directive" {
+  tmux set -gu @claude_role 2>/dev/null || true
+  tmux set-option -pu -t "$MGR" @claude_role 2>/dev/null || true
+
+  run_session_start "$MGR"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  [ "$(tmux show-options -pqv -t "$MGR" @claude_role)" = "coordinator" ]
+  [ -z "$(tmux show -gqv @claude_role)" ]
+}
+
+@test "session-start emits no cwd directive when the worktree is missing" {
+  TMUX_PANE="$WKR" CLAUDE_ROLE=worker WORKTREE_PATH="${WORKTREE}/does-not-exist" \
+    run bash "${ROOT}/.claude/hooks/session-start.sh"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "session-start is a silent no-op outside tmux" {
+  run env -u TMUX -u TMUX_PANE bash "${ROOT}/.claude/hooks/session-start.sh"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
 }
