@@ -220,3 +220,126 @@ order_ids() {
   [ "$status" -eq 0 ]
   echo "$output" | grep -q -- '-p 0'
 }
+
+# =============================================================================
+# Worktree grouping
+# =============================================================================
+
+# Write a plan and group it, rather than dry-running the create commands.
+batches() {
+  printf '%s' "$1" > "$PLAN"
+  shift
+  run "$PLAN2BEADS" "$PLAN" --batches "$@"
+}
+
+worktree_count() {
+  echo "$output" | sed -n 's/^\([0-9]*\) worktree(s).*/\1/p'
+}
+
+TWO_CHAINS='[{"id":1,"description":"auth model","touch_points":[{"file":"src/auth/model.py"}]},
+             {"id":2,"description":"auth api","touch_points":[{"file":"src/auth/api.py"}],"depends":[1]},
+             {"id":3,"description":"billing model","touch_points":[{"file":"src/billing/model.py"}]},
+             {"id":4,"description":"billing api","touch_points":[{"file":"src/billing/api.py"}],"depends":[3]}]'
+
+@test "independent chains on disjoint files get one worktree each" {
+  batches "$TWO_CHAINS"
+  [ "$status" -eq 0 ]
+  [ "$(worktree_count)" = "2" ]
+}
+
+@test "a dependency chain is one sequential worktree, not one per bead" {
+  batches '[{"id":1,"description":"a","touch_points":[{"file":"a.py"}]},
+            {"id":2,"description":"b","touch_points":[{"file":"b.py"}],"depends":[1]},
+            {"id":3,"description":"c","touch_points":[{"file":"c.py"}],"depends":[2]}]'
+  [ "$status" -eq 0 ]
+  [ "$(worktree_count)" = "1" ]
+  echo "$output" | grep -q 'longest chain 3'
+  echo "$output" | grep -q 'task-1 -> task-2 -> task-3'
+}
+
+@test "a shared file collapses otherwise independent chains" {
+  batches '[{"id":1,"description":"a","touch_points":[{"file":"a.py"},{"file":"shared.py"}]},
+            {"id":2,"description":"b","touch_points":[{"file":"b.py"},{"file":"shared.py"}]}]'
+  [ "$status" -eq 0 ]
+  [ "$(worktree_count)" = "1" ]
+  echo "$output" | grep -q 'both touch shared.py'
+}
+
+@test "file paths are normalized before comparison" {
+  batches '[{"id":1,"description":"a","touch_points":[{"file":"./src/x.py"}]},
+            {"id":2,"description":"b","touch_points":[{"file":"src/x.py"}]}]'
+  [ "$status" -eq 0 ]
+  [ "$(worktree_count)" = "1" ]
+}
+
+@test "tasks with no deps and no shared files are fully parallel" {
+  batches '[{"id":1,"description":"a","touch_points":[{"file":"a.py"}]},
+            {"id":2,"description":"b","touch_points":[{"file":"b.py"}]},
+            {"id":3,"description":"c","touch_points":[{"file":"c.py"}]}]'
+  [ "$status" -eq 0 ]
+  [ "$(worktree_count)" = "3" ]
+  echo "$output" | grep -q 'longest chain 1'
+}
+
+@test "tasks with no touch points at all stay independent" {
+  batches '[{"id":1,"description":"a"},{"id":2,"description":"b"}]'
+  [ "$status" -eq 0 ]
+  [ "$(worktree_count)" = "2" ]
+}
+
+@test "grouping explains each reason it merged tasks" {
+  batches '[{"id":1,"description":"a","touch_points":[{"file":"a.py"}]},
+            {"id":2,"description":"b","touch_points":[{"file":"a.py"}],"depends":[1]}]'
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q 'task-1 blocks task-2'
+  echo "$output" | grep -q 'both touch a.py'
+}
+
+@test "an external bead blocker is surfaced as a wait" {
+  batches '[{"id":1,"description":"a","depends":["bd-abc123"]}]'
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q 'waits on existing beads: bd-abc123'
+}
+
+@test "the runbook emits one worktree and one spawn per group" {
+  batches "$TWO_CHAINS"
+  [ "$status" -eq 0 ]
+  [ "$(echo "$output" | grep -c 'worktree-create.sh')" -eq 2 ]
+  [ "$(echo "$output" | grep -c 'spawn-agent.sh')" -eq 2 ]
+}
+
+@test "completed tasks are excluded from grouping" {
+  batches '[{"id":1,"description":"done","touch_points":[{"file":"a.py"}],"completion_status":true},
+            {"id":2,"description":"open","touch_points":[{"file":"b.py"}]}]'
+  [ "$status" -eq 0 ]
+  [ "$(worktree_count)" = "1" ]
+}
+
+@test "--batches with a mapping labels groups by bead id" {
+  printf '%s' "$TWO_CHAINS" > "$PLAN"
+  printf '{"1":"bd-x.1","2":"bd-x.2","3":"bd-x.3","4":"bd-x.4"}' > "${BATS_TEST_TMPDIR}/map.json"
+  run "$PLAN2BEADS" "$PLAN" --batches --resume "${BATS_TEST_TMPDIR}/map.json"
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -q 'bd-x.1 -> bd-x.2'
+  echo "$output" | grep -q -- '--bead bd-x.1'
+}
+
+@test "--batches-json reports worktrees, chain length and members" {
+  printf '%s' "$TWO_CHAINS" > "$PLAN"
+  run "$PLAN2BEADS" "$PLAN" --batches-json
+  [ "$status" -eq 0 ]
+  echo "$output" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+assert d['worktrees']==2, d
+assert d['longest_chain']==2, d
+assert sorted(len(g['tasks']) for g in d['groups'])==[2,2], d
+assert all(g['sequential'] for g in d['groups']), d
+"
+}
+
+@test "--batches creates nothing even without a bd on PATH" {
+  batches '[{"id":1,"description":"a"}]'
+  [ "$status" -eq 0 ]
+  ! echo "$output" | grep -q 'bd create'
+}

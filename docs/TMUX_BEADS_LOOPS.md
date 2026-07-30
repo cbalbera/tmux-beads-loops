@@ -154,9 +154,46 @@ Notes:
   partway, since the mapping is written after every successful create.
 - `bd dep tree <last task>` shows the chain; the epic's own tree does not.
 - A dependency chain does not fit worktree-per-bead, because each worktree is a
-  separate branch and task N+1 needs task N's commits. Run a chain as
-  successive beads in **one** worktree, and reserve worktree-per-bead for
-  branches of the graph that touch disjoint files.
+  separate branch and task N+1 needs task N's commits. `--batches` works out
+  the grouping for you — see below.
+
+## Plan Worktree Grouping
+
+Worktree-per-bead is wrong for any plan with dependencies. `--batches` computes
+the correct partition and prints a runbook:
+
+```bash
+# after creating the beads, so groups are labelled with bead ids
+scripts/tmux-beads-loops/plan2beads implementation_plan.json \
+  --batches --resume plan-beads.json
+
+# machine-readable, for scripting the spawn loop
+scripts/tmux-beads-loops/plan2beads implementation_plan.json \
+  --batches-json --resume plan-beads.json
+```
+
+Two tasks **must share a worktree** when either holds:
+
+- one depends on the other — each worktree is its own branch, and the dependent
+  needs the blocker's commits;
+- they touch a common `touch_points[].file` — independent branches editing the
+  same file collide at merge time.
+
+Take the union of both edge types; the connected components are the worktrees.
+Because every dependency edge is in that graph, **no dependency can span two
+components**, which is precisely why all components are safe to run at once.
+Within a component, run the beads sequentially in one pane, in the printed
+order.
+
+The output names why each merge happened (`task-1 blocks task-2`,
+`task-2 and task-4 both touch src/router.py`) and reports `longest chain`, which
+is a lower bound on wall-clock however many agents you run.
+
+Expect this to tell you a plan has *no* parallelism — a chain of four tasks is
+one worktree of four, and splitting it four ways would just create merge work.
+
+Caveat: the grouping is only as good as `touch_points[]`. A file a task edits
+but does not declare is invisible here, and two agents will collide on it.
 
 ## Create Worktrees Per Agent
 

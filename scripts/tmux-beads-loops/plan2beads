@@ -57,6 +57,14 @@ def main(argv=None):
         note("skipping %d completed task(s): %s"
              % (len(skipped_done), ", ".join(str(i) for i in skipped_done)))
 
+    if args.batches or args.batches_json:
+        groups = build_groups(pending, order)
+        if args.batches_json:
+            print(json.dumps(batches_payload(args, groups, already), indent=2))
+        else:
+            report_batches(args, groups, already)
+        return 0
+
     report_plan(order, already)
 
     if args.dry_run:
@@ -219,6 +227,155 @@ def describe_cycle(remaining):
     if node in seen:
         seen = seen[seen.index(node):]
     return " -> ".join(str(n) for n in seen + [node])
+
+
+# =============================================================================
+# Worktree grouping
+# =============================================================================
+
+def build_groups(pending, order):
+    """Partition tasks into worktrees.
+
+    Two tasks must share a worktree when either:
+
+      - one depends on the other, because each worktree is its own branch and
+        the dependent needs the blocker's commits; or
+      - they touch a common file, because independent branches editing the same
+        file collide at merge time.
+
+    Take the union of both edge types and the connected components are the
+    worktrees. Every dependency edge is in the graph, so no dependency can span
+    two components -- which is exactly why all components are safe to run
+    concurrently.
+    """
+    ids = [t["id"] for t in pending]
+    by_id = {t["id"]: t for t in pending}
+    parent = {tid: tid for tid in ids}
+    edges = []
+
+    for task in pending:
+        for blocker in task["blockers"]:
+            edges.append((blocker, task["id"], "depends", None))
+            union(parent, blocker, task["id"])
+
+    for owner_a, owner_b, path in shared_files(pending):
+        edges.append((owner_a, owner_b, "file", path))
+        union(parent, owner_a, owner_b)
+
+    position = {t["id"]: index for index, t in enumerate(order)}
+    buckets = {}
+    for tid in ids:
+        buckets.setdefault(find(parent, tid), []).append(tid)
+
+    groups = []
+    for members in buckets.values():
+        members.sort(key=lambda tid: position[tid])
+        member_set = set(members)
+        groups.append({
+            "tasks": [by_id[tid] for tid in members],
+            "edges": [e for e in edges if e[0] in member_set and e[1] in member_set],
+            "external": sorted({ref for tid in members for ref in by_id[tid]["external"]}),
+        })
+    # Longest first: the biggest group is the critical path worth starting early.
+    groups.sort(key=lambda g: (-len(g["tasks"]), position[g["tasks"][0]["id"]]))
+    return groups
+
+
+def shared_files(pending):
+    """Every (task_a, task_b, path) pair that touches a common file."""
+    owners = {}
+    for task in pending:
+        for path in touch_files(task):
+            owners.setdefault(path, []).append(task["id"])
+
+    pairs = []
+    for path, tids in sorted(owners.items()):
+        unique = sorted(set(tids))
+        for index in range(len(unique) - 1):
+            pairs.append((unique[index], unique[index + 1], path))
+    return pairs
+
+
+def touch_files(task):
+    paths = set()
+    for tp in task["touch_points"]:
+        path = tp if isinstance(tp, str) else (tp.get("file") if isinstance(tp, dict) else None)
+        path = (path or "").strip()
+        if path:
+            paths.add(os.path.normpath(path))
+    return paths
+
+
+def group_name(group, mapping):
+    bead = mapping.get(str(group["tasks"][0]["id"]))
+    return bead or "group-task-%s" % group["tasks"][0]["id"]
+
+
+def group_label(task, mapping):
+    return mapping.get(str(task["id"])) or "task-%s" % task["id"]
+
+
+def report_batches(args, groups, mapping):
+    sequential = max(len(g["tasks"]) for g in groups)
+    print("%d worktree(s); longest chain %d task(s)"
+          % (len(groups), sequential))
+    if not mapping:
+        note("no --resume mapping given, so tasks are shown by plan id; "
+             "rerun with --resume <map> to see bead ids")
+
+    for index, group in enumerate(groups, 1):
+        name = group_name(group, mapping)
+        kind = "sequential" if len(group["tasks"]) > 1 else "single"
+        print("\ngroup %d — %s, %d task(s), %s"
+              % (index, name, len(group["tasks"]), kind))
+        print("  order: %s"
+              % " -> ".join(group_label(t, mapping) for t in group["tasks"]))
+        for reason in explain_group(group, mapping):
+            print("  %s" % reason)
+        if group["external"]:
+            print("  waits on existing beads: %s" % ", ".join(group["external"]))
+
+    print("\n--- runbook ---")
+    print("# All groups are independent: every worktree below can start now.")
+    for index, group in enumerate(groups, 1):
+        name = group_name(group, mapping)
+        print("\n# group %d (%d task(s))" % (index, len(group["tasks"])))
+        print("scripts/tmux-beads-loops/worktree-create.sh %s" % name)
+        first = group["tasks"][0]
+        print("scripts/tmux-beads-loops/spawn-agent.sh claude --worktree .worktrees/%s "
+              "--bead %s --name %s" % (name, group_label(first, mapping), name))
+        for task in group["tasks"]:
+            print("#   then delegate: %s" % group_label(task, mapping))
+        if len(group["tasks"]) > 1:
+            print("#   one at a time, in that order, to the SAME pane")
+
+
+def explain_group(group, mapping):
+    reasons = []
+    for left, right, kind, detail in group["edges"]:
+        a = mapping.get(str(left)) or "task-%s" % left
+        b = mapping.get(str(right)) or "task-%s" % right
+        if kind == "depends":
+            reasons.append("%s blocks %s" % (a, b))
+        else:
+            reasons.append("%s and %s both touch %s" % (a, b, detail))
+    return reasons
+
+
+def batches_payload(args, groups, mapping):
+    return {
+        "plan": args.plan,
+        "worktrees": len(groups),
+        "longest_chain": max(len(g["tasks"]) for g in groups),
+        "groups": [{
+            "name": group_name(group, mapping),
+            "tasks": [t["id"] for t in group["tasks"]],
+            "beads": [mapping.get(str(t["id"])) for t in group["tasks"]],
+            "sequential": len(group["tasks"]) > 1,
+            "waits_on": group["external"],
+            "reasons": explain_group(group, mapping),
+        } for group in groups],
+    }
 
 
 # =============================================================================
@@ -424,6 +581,19 @@ def derive_title(description, limit=72):
     return first or description[:limit]
 
 
+def find(parent, node):
+    while parent[node] != node:
+        parent[node] = parent[parent[node]]
+        node = parent[node]
+    return node
+
+
+def union(parent, left, right):
+    a, b = find(parent, left), find(parent, right)
+    if a != b:
+        parent[b] = a
+
+
 def first_present(entry, keys):
     for key in keys:
         if key in entry:
@@ -468,6 +638,10 @@ def parse_args(argv):
     parser.add_argument("--no-daemon", action="store_true", help="pass --no-daemon to bd")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the order and the exact bd commands, create nothing")
+    parser.add_argument("--batches", action="store_true",
+                        help="print the worktree grouping and a runbook, create nothing")
+    parser.add_argument("--batches-json", action="store_true",
+                        help="machine-readable worktree grouping, create nothing")
     return parser.parse_args(argv)
 
 
