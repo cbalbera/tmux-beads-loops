@@ -29,7 +29,7 @@ teardown() {
 }
 
 stop_script() {
-  echo "/Users/braydon/projects/experiments/tmux-beads-loops/scripts/tmux-beads-loops/stop.sh"
+  echo "$(get_hooks_dir)/stop.sh"
 }
 
 # =============================================================================

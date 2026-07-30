@@ -30,6 +30,8 @@ codex="${TMUX_BEADS_BOOTSTRAP_CODEX:-}"
 split="${TMUX_BEADS_SPAWN_SPLIT:-h}"
 base_pane="${TMUX_BEADS_BASE_PANE:-}"
 layout="${TMUX_BEADS_BOOTSTRAP_LAYOUT:-}"
+shell="${TMUX_BEADS_SHELL:-${SHELL:-/bin/zsh}}"
+shell_flags="${TMUX_BEADS_SHELL_FLAGS:--lic}"
 force=0
 
 while [ "$#" -gt 0 ]; do
@@ -78,6 +80,50 @@ is_number() {
   printf '%s' "$1" | grep -Eq '^[0-9]+$'
 }
 
+# Resolve whether an agent kind has a runnable command. Mirrors spawn-agent.sh's
+# resolution order, and retries through an interactive login shell because the
+# clauded/codexd defaults are commonly shell aliases.
+agent_available() {
+  local kind="$1"
+  local explicit primary fallback candidates candidate
+
+  case "$kind" in
+    claude)
+      explicit="${TMUX_BEADS_CLAUDE_CMD:-}"
+      primary="clauded"
+      fallback="claude"
+      ;;
+    codex)
+      explicit="${TMUX_BEADS_CODEX_CMD:-}"
+      primary="codexd"
+      fallback="codex"
+      ;;
+    *)
+      explicit=""
+      primary="$kind"
+      fallback=""
+      ;;
+  esac
+
+  if [ -n "$explicit" ]; then
+    candidates="${explicit%% *}"
+  else
+    candidates="$primary $fallback"
+  fi
+
+  for candidate in $candidates; do
+    [ -n "$candidate" ] || continue
+    if command -v "$candidate" >/dev/null 2>&1; then
+      return 0
+    fi
+    if "$shell" "$shell_flags" "command -v $candidate" >/dev/null 2>&1; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
 if [ -z "$claude" ] && [ -z "$codex" ]; then
   if [ -z "$total" ]; then
     total="2"
@@ -86,14 +132,41 @@ if [ -z "$claude" ] && [ -z "$codex" ]; then
     echo "tmux-beads-loops: --total must be numeric" >&2
     exit 1
   fi
-  claude=$(( (total + 1) / 2 ))
-  codex=$(( total - claude ))
+
+  # Only split across CLIs that are installed; an unconditional even split
+  # spawns panes that exit immediately for whichever CLI is missing.
+  claude_ok=0
+  codex_ok=0
+  agent_available claude && claude_ok=1
+  agent_available codex && codex_ok=1
+
+  if [ "$claude_ok" -eq 1 ] && [ "$codex_ok" -eq 1 ]; then
+    claude=$(( (total + 1) / 2 ))
+    codex=$(( total - claude ))
+  elif [ "$claude_ok" -eq 1 ]; then
+    claude="$total"
+    codex=0
+    echo "tmux-beads-loops: codex CLI not found; assigning all ${total} pane(s) to claude" >&2
+  elif [ "$codex_ok" -eq 1 ]; then
+    claude=0
+    codex="$total"
+    echo "tmux-beads-loops: claude CLI not found; assigning all ${total} pane(s) to codex" >&2
+  else
+    echo "tmux-beads-loops: no agent CLI found (claude/codex); set TMUX_BEADS_CLAUDE_CMD or use spawn-agent.sh --cmd" >&2
+    exit 1
+  fi
 else
   claude="${claude:-0}"
   codex="${codex:-0}"
   if ! is_number "$claude" || ! is_number "$codex"; then
     echo "tmux-beads-loops: --claude/--codex must be numeric" >&2
     exit 1
+  fi
+  if [ "$claude" -gt 0 ] && ! agent_available claude; then
+    echo "tmux-beads-loops: warning: claude CLI not found; those panes will exit immediately" >&2
+  fi
+  if [ "$codex" -gt 0 ] && ! agent_available codex; then
+    echo "tmux-beads-loops: warning: codex CLI not found; those panes will exit immediately" >&2
   fi
   total=$((claude + codex))
 fi

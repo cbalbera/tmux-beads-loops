@@ -79,7 +79,10 @@ if [ -z "$pane_target" ]; then
 fi
 
 agent_kind="${TMUX_BEADS_AGENT_KIND:-agent}"
-message="Sub-agent finished. Resume orchestration now. Role: ${role}. Agent: ${agent_kind}. Pane: ${pane_target}. Bead: ${assigned_bead}. Worktree: ${worktree_path}. Review that pane's output, update task state, and delegate the next step."
+# Keep this message free of shell metacharacters (quotes, backticks, $): it is
+# typed into the manager pane, which may be a plain shell rather than an agent
+# TUI, and an unmatched quote leaves that shell stuck in continuation mode.
+message="Sub-agent finished. Resume orchestration now. Role: ${role}. Agent: ${agent_kind}. Pane: ${pane_target}. Bead: ${assigned_bead}. Worktree: ${worktree_path}. Review the pane output, update task state, and delegate the next step."
 
 tmux set -pt "${TMUX_PANE:-}" @assigned_bead "" 2>/dev/null || tmux set @assigned_bead "" 2>/dev/null || true
 tmux set -pt "${TMUX_PANE:-}" @worktree_path "" 2>/dev/null || tmux set @worktree_path "" 2>/dev/null || true

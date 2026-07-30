@@ -98,7 +98,9 @@ if [ -z "$target" ]; then
 fi
 
 target_pane_id="$(tmux display-message -p -t "$target" '#{pane_id}')"
-current_pane_id="$(tmux display-message -p '#{pane_id}')"
+# Must resolve our own pane via $TMUX_PANE: an untargeted display-message returns
+# the session's *active* pane, which is the freshly spawned worker, not us.
+current_pane_id="${TMUX_BEADS_PANE_ID:-${TMUX_PANE:-$(tmux display-message -p '#{pane_id}')}}"
 manager_pane_id="$(tmux show -gqv @beads_manager_pane)"
 
 if [ "$allow_self" -ne 1 ]; then
